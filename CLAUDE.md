@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A C# NuGet package providing thread-safe FIFO (first-in-first-out) and LRU (least-recently-used) cache implementations with support for events, persistence, and expiration.
 
-**Targets:** .NET Standard 2.0/2.1, .NET 6.0, .NET 8.0
+**Targets:** .NET Standard 2.0/2.1, .NET 8.0, .NET 10.0
 
 ## Build and Test Commands
 
@@ -35,11 +35,11 @@ dotnet run --project src/Test.Events/Test.Events.csproj
 ### Core Components
 
 **Cache Implementations** (`FIFOCache<T1, T2>`, `LRUCache<T1, T2>`)
-- Both inherit from abstract base class `ICache<T1, T2>` (src/Caching/ICache.cs:11)
+- Both inherit from abstract base class `CacheBase<T1, T2>` (src/Caching/CacheBase.cs)
 - T1 is the key type, T2 is the value type
 - Thread-safe via internal `_CacheLock` object
-- Internally store data in `Dictionary<T1, DataNode<T2>>` (src/Caching/ICache.cs:96)
-- Both run a background `ExpirationTask` for automatic expiration handling (src/Caching/ICache.cs:99)
+- Internally store data in `Dictionary<T1, DataNode<T2>>` (`_Cache`), a `LinkedList<T1>` in eviction order (`_Order`), and the set of keys that have an expiration (`_Expiring`). Every add and removal goes through `CacheBase.InsertEntry`/`RemoveEntry`/`EvictFromHead` so the three stay in step; never touch `_Cache` directly. Eviction takes entries off the head of `_Order` (O(1) per entry); never sort the cache
+- Both run a background `ExpirationTask` for automatic expiration handling; it checks only `_Expiring`
 
 **DataNode** (src/Caching/DataNode.cs:9)
 - Wraps cached values with metadata: `Added`, `LastUsed`, `Expiration`
@@ -53,8 +53,7 @@ dotnet run --project src/Test.Events/Test.Events.csproj
 ### Persistence Layer
 
 **IPersistenceDriver<T1, T2>** (src/Caching/IPersistenceDriver.cs:8)
-- Abstract class that must be implemented for custom persistence
-- Called synchronously during cache operations: `Write()` on add, `Delete()` on remove/evict, `Clear()` on clear
+- Async interface implemented for custom persistence. It mirrors the cache: `WriteAsync` on add, `DeleteAsync` on remove, eviction, and expiration, `ClearAsync` on clear; `GetAsync` only from `Prepopulate` (never on a miss)
 - Reference implementation: `Test.Persistence.PersistenceDriver` (src/Test.Persistence/PersistenceDriver.cs:8) - simple file-based storage
 
 ### Events System
@@ -66,7 +65,8 @@ dotnet run --project src/Test.Events/Test.Events.csproj
 
 ### Expiration Mechanism
 
-- Background task runs every `ExpirationIntervalMs` (default: 1000ms) checking for expired entries (src/Caching/ICache.cs:74)
+- Background task runs every `ExpirationIntervalMs` (default: 1000ms) checking entries that have an expiration
+- Memory: `DataNode.Size` holds the size counted when the entry was added; removal subtracts exactly that, never a fresh `EstimateSize`
 - Expired entries trigger the `Expired` event and are removed automatically (src/Caching/FIFOCache.cs:435)
 - Expiration timestamps must be in UTC and in the future
 

@@ -104,6 +104,12 @@
             Equality comparer used for keys.
             </summary>
         </member>
+        <member name="P:Caching.CacheBase`2.OrderOnAccess">
+            <summary>
+            True when an access moves an entry to the tail of the eviction order (LRU); false when only insertion
+            orders entries (FIFO).
+            </summary>
+        </member>
         <member name="M:Caching.CacheBase`2.Dispose">
             <summary>
             Dispose of the object. Do not use after disposal.
@@ -381,6 +387,42 @@
             Mark a cache entry as used and refresh sliding expiration when enabled.
             </summary>
             <param name="node">Node that was accessed.</param>
+        </member>
+        <member name="M:Caching.CacheBase`2.ResetEntries">
+            <summary>
+            Create empty entry structures: the dictionary, the policy-ordered list, and the set of expiring keys.
+            Callers hold _CacheLock, or are constructing the cache.
+            </summary>
+        </member>
+        <member name="M:Caching.CacheBase`2.InsertEntry(`0,Caching.DataNode{`1},System.Int64)">
+            <summary>
+            Add an entry at the tail of the eviction order. Callers hold _CacheLock and have removed any entry with the
+            same key.
+            </summary>
+            <param name="key">Key.</param>
+            <param name="node">Entry.</param>
+            <param name="size">Size to count in CurrentMemoryBytes (0 when memory is not tracked).</param>
+        </member>
+        <member name="M:Caching.CacheBase`2.RemoveEntry(`0,Caching.DataNode{`1})">
+            <summary>
+            Remove an entry from every structure and subtract the size counted when it was added. Callers hold _CacheLock.
+            </summary>
+            <param name="key">Key.</param>
+            <param name="node">The entry stored under the key.</param>
+        </member>
+        <member name="M:Caching.CacheBase`2.EvictFromHead(System.Int32)">
+            <summary>
+            Remove up to count entries from the head of the eviction order. Callers hold _CacheLock.
+            </summary>
+            <param name="count">Maximum number of entries to remove.</param>
+            <returns>The removed keys, oldest first.</returns>
+        </member>
+        <member name="M:Caching.CacheBase`2.CollectExpired(System.DateTime)">
+            <summary>
+            Find entries whose expiration has passed, looking only at entries that have an expiration. Callers hold _CacheLock.
+            </summary>
+            <param name="nowUtc">The current time.</param>
+            <returns>The expired entries; not yet removed.</returns>
         </member>
         <member name="M:Caching.CacheBase`2.WaitForNextSweepAsync(System.Threading.CancellationToken)">
             <summary>
@@ -1076,6 +1118,18 @@
             Use order. Used for LRU eviction.
             </summary>
         </member>
+        <member name="P:Caching.DataNode`1.OrderNode">
+            <summary>
+            The entry's position in its cache's policy-ordered list (a LinkedListNode of the cache's key type), or null
+            when the entry is not in a cache.
+            </summary>
+        </member>
+        <member name="P:Caching.DataNode`1.Size">
+            <summary>
+            The size counted in the cache's CurrentMemoryBytes for this entry, fixed when it was added, so removing it
+            subtracts exactly what adding it added even if the value has changed since.
+            </summary>
+        </member>
         <member name="M:Caching.DataNode`1.#ctor">
             <summary>
             Instantiate.
@@ -1206,6 +1260,13 @@
             Persistence driver interface. Implement this interface for custom persistence.
             All methods are async for non-blocking I/O operations.
             </summary>
+            <remarks>
+            The driver mirrors the cache; it is not a read-through or write-behind backing store. The cache calls
+            <see cref="M:Caching.IPersistenceDriver`2.WriteAsync(`0,`1,System.Threading.CancellationToken)"/> when an entry is added or replaced; <see cref="M:Caching.IPersistenceDriver`2.DeleteAsync(`0,System.Threading.CancellationToken)"/> when an entry is removed,
+            evicted, or expires; <see cref="M:Caching.IPersistenceDriver`2.ClearAsync(System.Threading.CancellationToken)"/> on clear; and <see cref="M:Caching.IPersistenceDriver`2.EnumerateAsync(System.Threading.CancellationToken)"/> and
+            <see cref="M:Caching.IPersistenceDriver`2.GetAsync(`0,System.Threading.CancellationToken)"/> only from Prepopulate. A cache miss never calls the driver. To cache a store that must
+            keep entries the cache evicts, use the cache without a driver and read and write the store yourself.
+            </remarks>
             <typeparam name="T1">Type of key.</typeparam>
             <typeparam name="T2">Type of value.</typeparam>
         </member>
@@ -1354,6 +1415,9 @@
             <inheritdoc />
         </member>
         <member name="P:Caching.LRUCache`2.TelemetryCacheType">
+            <inheritdoc />
+        </member>
+        <member name="P:Caching.LRUCache`2.OrderOnAccess">
             <inheritdoc />
         </member>
         <member name="M:Caching.LRUCache`2.ExpirationTask(System.Threading.CancellationToken)">

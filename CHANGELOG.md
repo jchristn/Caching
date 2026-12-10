@@ -1,5 +1,39 @@
 # Change Log
 
+## v5.1.6
+
+### Performance
+- **Eviction is O(1) per entry.** `FIFOCache` and `LRUCache` found eviction victims by sorting every entry
+  (`OrderBy` on the sequence) while holding the cache lock: once per capacity eviction, and once **per evicted
+  entry** for memory-based eviction. With 100,000 entries each eviction took about 0.9 ms, and every other
+  operation on the cache waited. Entries are now kept in a linked list in policy order (insertion for FIFO, use for
+  LRU), and victims come off its head. 100,000 evictions at that size now take about 0.1 s instead of about 90 s.
+- **The expiration sweep only looks at entries that have an expiration.** It used to scan every entry every
+  `ExpirationIntervalMs` (default 1 s) under the cache lock, even when no entry could expire.
+
+### Bug Fixes
+- **Memory accounting with values that change after being added**: `CurrentMemoryBytes` was increased by
+  `SizeEstimator(value)` on add and decreased by calling `SizeEstimator` again on remove, replace, eviction, and
+  expiration. For a mutable value that changed size in between, or after `SizeEstimator` was replaced, the two
+  differed, so `CurrentMemoryBytes` drifted permanently (it could go negative) and `MaxMemoryBytes` was enforced
+  against the wrong total. Each entry now remembers the size it was added with, and exactly that is subtracted.
+  Re-adding a changed object with `AddReplace` counts its new size.
+
+### Documentation
+- README: persistence semantics (the driver mirrors the cache, and eviction deletes from it), a cache-aside example
+  for putting a cache in front of a database, how memory accounting treats changed values, and sharding caches for
+  high read concurrency.
+- `IPersistenceDriver` XML docs state when each method is called.
+
+### Tests
+- New cases: `Eviction/CapacityEvictionScales`, `Eviction/PolicyOrderAtScale`, `Memory/MemoryEvictionScales`,
+  `Memory/MutableValueAccounting`, `Memory/EstimatorChangeAccounting`, `Expiration/SweepOnlyExpiring`, and
+  `Expiration/ExpiringKeyReplaced`. On 5.1.5 the scale cases exceed their 5 s budget by more than an order of
+  magnitude and the accounting cases fail; the expiration cases check that the new sweep bookkeeping stays correct.
+
+No public API changes.
+
+
 ## v5.1.4
 
 ### Bug Fixes

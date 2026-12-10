@@ -51,6 +51,18 @@
         /// </summary>
         internal long LastUsedSequence { get; set; }
 
+        /// <summary>
+        /// The entry's position in its cache's policy-ordered list (a LinkedListNode of the cache's key type), or null
+        /// when the entry is not in a cache.
+        /// </summary>
+        internal object OrderNode { get; set; }
+
+        /// <summary>
+        /// The size counted in the cache's CurrentMemoryBytes for this entry, fixed when it was added, so removing it
+        /// subtracts exactly what adding it added even if the value has changed since.
+        /// </summary>
+        internal long Size { get; set; }
+
         #endregion
 
         #region Private-Members

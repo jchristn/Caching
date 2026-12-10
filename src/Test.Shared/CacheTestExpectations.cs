@@ -15,6 +15,9 @@ namespace Test.Shared
         public const int ConcurrentOperationsPerWorker = 250;
         public const int AddOrUpdateIterations = 500;
         public const long MemoryLimitBytes = 10;
+        public const int ScaleCapacity = 100000;
+        public const int ScaleInsertCount = 200000;
+        public const int OrderScaleCapacity = 50000;
         public static readonly TimeSpan ExpirationPollInterval = TimeSpan.FromMilliseconds(25);
         public static readonly TimeSpan ExpirationTimeout = TimeSpan.FromSeconds(3);
         public static readonly TimeSpan ScaleBudget = TimeSpan.FromSeconds(5);

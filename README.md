@@ -34,7 +34,7 @@ Install-Package Caching
 
 ## Current Release
 
-The current package version is **5.1.4**, which fixes eviction order: `FIFOCache` and `LRUCache` now order entries by an internal sequence instead of wall-clock timestamps, so entries added or used within the same clock tick are evicted in the correct order. Previously, an LRU cache could evict the most recently used entry. Version 5.1.3 was a maintenance release that updated test dependencies. Version 5.1.2 makes every `Try*` method (`TryGet`, `TryAddReplace`, `TryGetOrAdd`, `TryRemove`) return `false` instead of throwing for any failure, including null keys, value factory exceptions, and persistence driver exceptions; only `ObjectDisposedException` is thrown after disposal. Version 5.1.1 keeps the expiration task running after persistence or `Expired` handler failures, stops synchronous `GetOrAdd`/`AddOrUpdate` from running factories, persistence, and event handlers under the cache lock, and makes `ExpirationIntervalMs` changes take effect immediately. Version 5.1.0 added built-in observability: metrics and traces through the standard .NET `Meter` and `ActivitySource` APIs (both named `Caching`), ready for Prometheus, Tempo, Grafana, or any OTLP backend. See [Telemetry](#9-telemetry) and [TELEMETRY.md](TELEMETRY.md).
+The current package version is **5.1.6**, which makes eviction O(1) per entry instead of sorting the whole cache, keeps memory accounting exact when cached values change after they are added, and limits each expiration sweep to entries that have an expiration. Public API and behavior are otherwise unchanged; see the [CHANGELOG](CHANGELOG.md). Version 5.1.5 fixed NuGet packaging. Version 5.1.4 fixed eviction order: `FIFOCache` and `LRUCache` now order entries by an internal sequence instead of wall-clock timestamps, so entries added or used within the same clock tick are evicted in the correct order. Previously, an LRU cache could evict the most recently used entry. Version 5.1.3 was a maintenance release that updated test dependencies. Version 5.1.2 makes every `Try*` method (`TryGet`, `TryAddReplace`, `TryGetOrAdd`, `TryRemove`) return `false` instead of throwing for any failure, including null keys, value factory exceptions, and persistence driver exceptions; only `ObjectDisposedException` is thrown after disposal. Version 5.1.1 keeps the expiration task running after persistence or `Expired` handler failures, stops synchronous `GetOrAdd`/`AddOrUpdate` from running factories, persistence, and event handlers under the cache lock, and makes `ExpirationIntervalMs` changes take effect immediately. Version 5.1.0 added built-in observability: metrics and traces through the standard .NET `Meter` and `ActivitySource` APIs (both named `Caching`), ready for Prometheus, Tempo, Grafana, or any OTLP backend. See [Telemetry](#9-telemetry) and [TELEMETRY.md](TELEMETRY.md).
 
 ## Quick Start
 
@@ -213,6 +213,63 @@ cache.AddReplace("key2", "value2");
 cache.Remove("key2");
 ```
 
+#### Persistence semantics
+
+The persistence driver **mirrors** the cache: it holds what the cache holds. It is not a read-through or write-behind
+backing store.
+
+| Cache event | Driver call |
+|---|---|
+| Add or replace (`AddReplace`, `GetOrAdd` miss, `AddOrUpdate`) | `WriteAsync` |
+| `Remove`, `TryRemove` | `DeleteAsync` |
+| **Eviction** (capacity or memory) | `DeleteAsync` |
+| Expiration | `DeleteAsync` |
+| `Clear` | `ClearAsync` |
+| `Prepopulate` | `EnumerateAsync`, then `GetAsync` per key |
+| `Get` / `TryGet` miss | none: the driver is not consulted |
+
+Because eviction deletes from the driver, do not point a driver at a database that must keep everything. To put a
+cache in front of such a store, use the cache without a driver (cache-aside):
+
+```csharp
+public sealed class CachedUsers : IDisposable
+{
+    private readonly LRUCache<string, User> _Cache = new LRUCache<string, User>(capacity: 100000, evictCount: 1);
+    private readonly IUserStore _Store;
+
+    public CachedUsers(IUserStore store)
+    {
+        _Store = store;
+        _Cache.MaxMemoryBytes = 64 * 1024 * 1024;
+        _Cache.SizeEstimator = user => 64 + user.Name.Length * 2;
+    }
+
+    public User Get(string id)
+    {
+        if (_Cache.TryGet(id, out User user)) return user;
+        user = _Store.Load(id);                 // miss: read the store
+        if (user != null) _Cache.AddReplace(id, user);
+        return user;
+    }
+
+    public void Save(string id, User user)
+    {
+        _Store.Save(id, user);                  // the store first, so the cache never holds unsaved data
+        _Cache.AddReplace(id, user);            // re-adding also updates the entry's size if the object changed
+    }
+
+    public void Delete(string id)
+    {
+        _Store.Delete(id);
+        _Cache.TryRemove(id, out _);
+    }
+
+    public void Dispose() => _Cache.Dispose();
+}
+```
+
+Eviction then only drops entries from memory; the store keeps them.
+
 ### 6. Statistics
 
 ```csharp
@@ -254,6 +311,10 @@ cache.AddReplace("large", new byte[10 * 1024 * 1024]); // 10MB
 
 Console.WriteLine($"Memory used: {cache.CurrentMemoryBytes} bytes");
 ```
+
+Each entry's size is estimated once, when it is added, and exactly that amount is subtracted when it is removed,
+replaced, evicted, or expired. If you cache mutable objects and change one in place, call `AddReplace` with the same
+object to have its new size counted.
 
 ### 8. Configuration Options
 
@@ -393,8 +454,8 @@ Parallel.For(0, 1000, i =>
    - Higher capacity = better hit rate but more memory
 
 3. **Tune EvictCount**:
-   - Larger `EvictCount` = fewer eviction operations but more items removed at once
-   - Smaller `EvictCount` = more frequent evictions but finer-grained
+   - Eviction costs O(1) per entry removed, at any cache size, so `EvictCount` only controls how many entries
+     leave at once when the cache is full; 1 keeps the cache as full as possible
 
 4. **Use TryGet for Optional Lookups**:
    - `TryGet` is faster than catching exceptions from `Get`
@@ -404,8 +465,12 @@ Parallel.For(0, 1000, i =>
    - Offload heavy work to background tasks
 
 6. **Memory Limits**:
-   - Only use `MaxMemoryBytes` if needed; it adds overhead
+   - Only use `MaxMemoryBytes` if needed; it calls `SizeEstimator` once per add
    - Provide accurate `SizeEstimator` for best results
+
+7. **High Read Concurrency**:
+   - Each cache has one lock, and an LRU `Get` takes it to record the access. For many threads reading at once,
+     split keys across several caches by hash (for example 16), each with its share of the capacity and memory
 
 ## Migrating from v4.x to v5.0
 

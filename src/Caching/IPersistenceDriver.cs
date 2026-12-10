@@ -8,6 +8,13 @@ namespace Caching
     /// Persistence driver interface. Implement this interface for custom persistence.
     /// All methods are async for non-blocking I/O operations.
     /// </summary>
+    /// <remarks>
+    /// The driver mirrors the cache; it is not a read-through or write-behind backing store. The cache calls
+    /// <see cref="WriteAsync"/> when an entry is added or replaced; <see cref="DeleteAsync"/> when an entry is removed,
+    /// evicted, or expires; <see cref="ClearAsync"/> on clear; and <see cref="EnumerateAsync"/> and
+    /// <see cref="GetAsync"/> only from Prepopulate. A cache miss never calls the driver. To cache a store that must
+    /// keep entries the cache evicts, use the cache without a driver and read and write the store yourself.
+    /// </remarks>
     /// <typeparam name="T1">Type of key.</typeparam>
     /// <typeparam name="T2">Type of value.</typeparam>
     public interface IPersistenceDriver<T1, T2>

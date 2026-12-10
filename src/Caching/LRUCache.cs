@@ -30,9 +30,7 @@ namespace Caching
             EvictCount = evictCount;
             _KeyComparer = comparer;
 
-            _Cache = comparer != null
-                ? new Dictionary<T1, DataNode<T2>>(comparer)
-                : new Dictionary<T1, DataNode<T2>>();
+            ResetEntries();
             _Persistence = null;
             _Token = _TokenSource.Token;
 
@@ -57,9 +55,7 @@ namespace Caching
             EvictCount = evictCount;
             _KeyComparer = comparer;
 
-            _Cache = comparer != null
-                ? new Dictionary<T1, DataNode<T2>>(comparer)
-                : new Dictionary<T1, DataNode<T2>>();
+            ResetEntries();
             _Persistence = persistence;
             _Token = _TokenSource.Token;
 
@@ -196,10 +192,7 @@ namespace Caching
 
             lock (_CacheLock)
             {
-                _Cache = _KeyComparer != null
-                    ? new Dictionary<T1, DataNode<T2>>(_KeyComparer)
-                    : new Dictionary<T1, DataNode<T2>>();
-                CurrentMemoryBytes = 0;
+                ResetEntries();
             }
 
             if (_Persistence != null)
@@ -432,40 +425,17 @@ namespace Caching
 
             lock (_CacheLock)
             {
-                if (_Cache.ContainsKey(key))
+                if (_Cache.TryGetValue(key, out DataNode<T2> existingNode))
                 {
-                    previousNode = _Cache[key];
-                    _Cache.Remove(key);
-
-                    if (MaxMemoryBytes > 0)
-                    {
-                        CurrentMemoryBytes -= EstimateSize(previousNode.Data);
-                    }
-
+                    previousNode = existingNode;
+                    RemoveEntry(key, existingNode);
                     wasReplaced = true;
                 }
 
-                // Capacity-based eviction (LRU: evict by use order)
+                // Capacity-based eviction (LRU: evict by use order). Entries are kept in policy order, so victims come off the head.
                 if (_Cache.Count >= Capacity)
                 {
-                    var toEvict = _Cache.OrderBy(x => x.Value.LastUsedSequence)
-                                        .Take(EvictCount)
-                                        .Select(x => x.Key)
-                                        .ToList();
-
-                    foreach (T1 evictKey in toEvict)
-                    {
-                        if (_Cache.TryGetValue(evictKey, out DataNode<T2> evictNode))
-                        {
-                            _Cache.Remove(evictKey);
-
-                            if (MaxMemoryBytes > 0)
-                            {
-                                CurrentMemoryBytes -= EstimateSize(evictNode.Data);
-                            }
-                        }
-                    }
-
+                    List<T1> toEvict = EvictFromHead(EvictCount);
                     if (toEvict.Count > 0)
                     {
                         evictedKeys = toEvict;
@@ -473,28 +443,23 @@ namespace Caching
                     }
                 }
 
-                // Memory-based eviction (LRU: evict by use order)
+                // Memory-based eviction (LRU: evict by use order).
+                long valueSize = 0;
                 if (MaxMemoryBytes > 0)
                 {
-                    long valueSize = EstimateSize(val);
+                    valueSize = EstimateSize(val);
 
                     while (CurrentMemoryBytes + valueSize > MaxMemoryBytes && _Cache.Count > 0)
                     {
-                        var toEvict = _Cache.OrderBy(x => x.Value.LastUsedSequence).First();
-                        _Cache.Remove(toEvict.Key);
-
-                        CurrentMemoryBytes -= EstimateSize(toEvict.Value.Data);
-
+                        List<T1> evicted = EvictFromHead(1);
                         if (evictedKeys == null) evictedKeys = new List<T1>();
-                        evictedKeys.Add(toEvict.Key);
-                        RecordEvictions(1, CacheTelemetryNames.EvictionReasonMemory);
+                        evictedKeys.AddRange(evicted);
+                        RecordEvictions(evicted.Count, CacheTelemetryNames.EvictionReasonMemory);
                     }
-
-                    CurrentMemoryBytes += valueSize;
                 }
 
                 addedNode = new DataNode<T2>(val, expiration);
-                _Cache.Add(key, addedNode);
+                InsertEntry(key, addedNode, valueSize);
             }
 
             // Persistence and events outside the lock
@@ -825,16 +790,10 @@ namespace Caching
 
             lock (_CacheLock)
             {
-                if (_Cache.ContainsKey(key))
+                if (_Cache.TryGetValue(key, out DataNode<T2> existingNode))
                 {
-                    val = _Cache[key];
-                    _Cache.Remove(key);
-
-                    if (MaxMemoryBytes > 0)
-                    {
-                        CurrentMemoryBytes -= EstimateSize(val.Data);
-                    }
-
+                    val = existingNode;
+                    RemoveEntry(key, existingNode);
                     existed = true;
                 }
             }
@@ -895,16 +854,10 @@ namespace Caching
 
             lock (_CacheLock)
             {
-                if (_Cache.ContainsKey(key))
+                if (_Cache.TryGetValue(key, out DataNode<T2> existingNode))
                 {
-                    node = _Cache[key];
-                    _Cache.Remove(key);
-
-                    if (MaxMemoryBytes > 0)
-                    {
-                        CurrentMemoryBytes -= EstimateSize(node.Data);
-                    }
-
+                    node = existingNode;
+                    RemoveEntry(key, existingNode);
                     existed = true;
                 }
             }
@@ -999,11 +952,7 @@ namespace Caching
                                     break;
                                 }
 
-                                _Cache.Add(key, node);
-                                if (MaxMemoryBytes > 0)
-                                {
-                                    CurrentMemoryBytes += valueSize;
-                                }
+                                InsertEntry(key, node, valueSize);
 
                                 added = true;
                             }
@@ -1031,6 +980,9 @@ namespace Caching
 
         /// <inheritdoc />
         internal override string TelemetryCacheType => CacheTelemetryNames.CacheTypeLru;
+
+        /// <inheritdoc />
+        internal override bool OrderOnAccess => true;
 
         #endregion
 
@@ -1062,20 +1014,13 @@ namespace Caching
                         {
                             if (_Cache == null) continue;
 
-                            expired = _Cache.Where(
-                                c => c.Value.Expiration != null && c.Value.Expiration.Value < DateTime.UtcNow)
-                                .ToList();
+                            expired = CollectExpired(DateTime.UtcNow);
 
-                            if (expired != null && expired.Count > 0)
+                            if (expired.Count > 0)
                             {
                                 foreach (KeyValuePair<T1, DataNode<T2>> entry in expired)
                                 {
-                                    _Cache.Remove(entry.Key);
-
-                                    if (MaxMemoryBytes > 0)
-                                    {
-                                        CurrentMemoryBytes -= EstimateSize(entry.Value.Data);
-                                    }
+                                    RemoveEntry(entry.Key, entry.Value);
                                 }
 
                                 RecordExpirations(expired.Count);
@@ -1169,6 +1114,10 @@ namespace Caching
                 {
                     _Cache?.Clear();
                     _Cache = null;
+                    _Order?.Clear();
+                    _Order = null;
+                    _Expiring?.Clear();
+                    _Expiring = null;
                     CurrentMemoryBytes = 0;
                     Capacity = 0;
                     EvictCount = 0;

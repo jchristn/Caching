@@ -82,7 +82,9 @@ namespace Test.Shared
                     Case(suite, "FifoTiedTimestamps", "FIFO eviction, Oldest, and Newest follow insertion order when timestamps tie", FifoTiedTimestampsAsync),
                     Case(suite, "LruTiedTimestamps", "LRU eviction follows access order when timestamps tie", LruTiedTimestampsAsync),
                     Case(suite, "MemoryTiedTimestamps", "Memory eviction follows each cache policy when timestamps tie", MemoryEvictionTiedTimestampsAsync),
-                    Case(suite, "TightLoopOrder", "Eviction order is exact for back-to-back operations with no delays", TightLoopEvictionOrderAsync)
+                    Case(suite, "TightLoopOrder", "Eviction order is exact for back-to-back operations with no delays", TightLoopEvictionOrderAsync),
+                    Case(suite, "CapacityEvictionScales", "Evicting one entry at a time from a 100,000-entry cache stays within budget", CapacityEvictionScalesAsync),
+                    Case(suite, "PolicyOrderAtScale", "Each policy evicts exactly the right entries from a 50,000-entry cache", PolicyOrderAtScaleAsync)
                 });
         }
 
@@ -99,7 +101,9 @@ namespace Test.Shared
                     Case(suite, "Relative", "Relative (TimeSpan) expiration overloads expire entries and reject past spans", RelativeExpirationAsync),
                     Case(suite, "IntervalValidation", "ExpirationIntervalMs rejects non-positive values", ExpirationIntervalValidationAsync),
                     Case(suite, "SlidingBoundedTtl", "Sliding expiration refreshes by the original TTL only", SlidingExpirationDoesNotInflateTtlAsync),
-                    Case(suite, "GetOrAddRefreshesSliding", "GetOrAdd refreshes an existing sliding-expiration entry", GetOrAddRefreshesSlidingExpirationAsync)
+                    Case(suite, "GetOrAddRefreshesSliding", "GetOrAdd refreshes an existing sliding-expiration entry", GetOrAddRefreshesSlidingExpirationAsync),
+                    Case(suite, "SweepOnlyExpiring", "Expiring entries expire among 100,000 entries that never expire", SweepOnlyExpiringAsync),
+                    Case(suite, "ExpiringKeyReplaced", "Replacing a key replaces whether it expires", ExpiringKeyReplacedAsync)
                 });
         }
 
@@ -116,7 +120,10 @@ namespace Test.Shared
                     Case(suite, "DefaultEstimator", "Default size estimator tracks string and byte[] values without a custom estimator", DefaultSizeEstimatorAsync),
                     Case(suite, "PolicyEviction", "Memory eviction follows each cache policy", MemoryEvictionPoliciesAsync),
                     Case(suite, "ExpirationAccounting", "Expiration decrements tracked memory", ExpirationReducesMemoryAsync),
-                    Case(suite, "PrepopulateAccounting", "Prepopulate tracks memory and honors MaxMemoryBytes", PrepopulateTracksMemoryLimitAsync)
+                    Case(suite, "PrepopulateAccounting", "Prepopulate tracks memory and honors MaxMemoryBytes", PrepopulateTracksMemoryLimitAsync),
+                    Case(suite, "MemoryEvictionScales", "Memory eviction of one entry per insert at 100,000 entries stays within budget", MemoryEvictionScalesAsync),
+                    Case(suite, "MutableValueAccounting", "Values that change size after being added are subtracted by the size they were added with", MutableValueAccountingAsync),
+                    Case(suite, "EstimatorChangeAccounting", "Changing SizeEstimator does not change what removing existing entries subtracts", EstimatorChangeAccountingAsync)
                 });
         }
 
@@ -1453,6 +1460,230 @@ namespace Test.Shared
                 AssertThrows<ObjectDisposedException>(() => cache.Clear(), PolicyMessage(policy, "Clear should throw after dispose"));
                 AssertThrows<ObjectDisposedException>(() => cache.Oldest(), PolicyMessage(policy, "Oldest should throw after dispose"));
                 AssertThrows<ObjectDisposedException>(() => cache.Newest(), PolicyMessage(policy, "Newest should throw after dispose"));
+            }
+
+            return Task.CompletedTask;
+        }
+
+        private static Task CapacityEvictionScalesAsync(CancellationToken cancellationToken)
+        {
+            foreach (CachePolicy policy in Policies)
+            {
+                using (CacheBase<int, string> cache = CreateCache<int, string>(policy, CacheTestExpectations.ScaleCapacity, 1))
+                {
+                    Stopwatch stopwatch = Stopwatch.StartNew();
+                    for (int i = 0; i < CacheTestExpectations.ScaleInsertCount; i++)
+                    {
+                        cache.AddReplace(i, "v");
+                    }
+                    stopwatch.Stop();
+
+                    // Every insert past capacity evicts exactly one entry, the oldest: the survivors are the last ScaleCapacity keys.
+                    int firstSurvivor = CacheTestExpectations.ScaleInsertCount - CacheTestExpectations.ScaleCapacity;
+                    AssertEqual(CacheTestExpectations.ScaleCapacity, cache.Count(), PolicyMessage(policy, "cache should be full"));
+                    AssertFalse(cache.Contains(firstSurvivor - 1), PolicyMessage(policy, "the last evicted key should be gone"));
+                    AssertTrue(cache.Contains(firstSurvivor), PolicyMessage(policy, "the oldest survivor should remain"));
+                    AssertEqual((long)(CacheTestExpectations.ScaleInsertCount - CacheTestExpectations.ScaleCapacity), cache.EvictionCount, PolicyMessage(policy, "one eviction per insert past capacity"));
+                    AssertTrue(stopwatch.Elapsed <= CacheTestExpectations.ScaleBudget, PolicyMessage(policy, "eviction at scale exceeded budget: " + stopwatch.Elapsed));
+                }
+            }
+
+            return Task.CompletedTask;
+        }
+
+        private static Task PolicyOrderAtScaleAsync(CancellationToken cancellationToken)
+        {
+            int capacity = CacheTestExpectations.OrderScaleCapacity;
+
+            foreach (CachePolicy policy in Policies)
+            {
+                using (CacheBase<int, string> cache = CreateCache<int, string>(policy, capacity, 1))
+                {
+                    for (int i = 0; i < capacity; i++) cache.AddReplace(i, "v");
+                    for (int i = 0; i < capacity; i += 2) cache.Get(i);
+                    for (int i = 0; i < capacity / 2; i++) cache.AddReplace(capacity + i, "v");
+
+                    for (int i = 0; i < capacity; i++)
+                    {
+                        // LRU: the touched (even) keys were used most recently, so the untouched (odd) keys go first.
+                        // FIFO: access does not matter, so the first half inserted goes.
+                        bool expected = policy == CachePolicy.Lru ? i % 2 == 0 : i >= capacity / 2;
+                        if (cache.Contains(i) != expected)
+                            throw new InvalidOperationException(PolicyMessage(policy, "key " + i + " should be " + (expected ? "present" : "evicted")));
+                    }
+
+                    for (int i = 0; i < capacity / 2; i++)
+                    {
+                        if (!cache.Contains(capacity + i))
+                            throw new InvalidOperationException(PolicyMessage(policy, "new key " + (capacity + i) + " should be present"));
+                    }
+                }
+            }
+
+            return Task.CompletedTask;
+        }
+
+        private static async Task SweepOnlyExpiringAsync(CancellationToken cancellationToken)
+        {
+            foreach (CachePolicy policy in Policies)
+            {
+                using (CacheBase<int, string> cache = CreateCache<int, string>(policy, CacheTestExpectations.ScaleCapacity + 10, 1))
+                {
+                    cache.ExpirationIntervalMs = (int)CacheTestExpectations.ExpirationPollInterval.TotalMilliseconds;
+                    for (int i = 0; i < CacheTestExpectations.ScaleCapacity; i++) cache.AddReplace(i, "v");
+                    for (int i = 0; i < 5; i++) cache.AddReplace(-1 - i, "expiring", DateTime.UtcNow.AddMilliseconds(100));
+
+                    await WaitUntilAsync(
+                        () => cache.Count() == CacheTestExpectations.ScaleCapacity,
+                        CacheTestExpectations.ExpirationTimeout,
+                        PolicyMessage(policy, "expiring entries did not expire"),
+                        cancellationToken);
+
+                    AssertEqual(5L, cache.ExpirationCount, PolicyMessage(policy, "exactly the expiring entries should expire"));
+                    AssertTrue(cache.Contains(0) && cache.Contains(CacheTestExpectations.ScaleCapacity - 1), PolicyMessage(policy, "entries without expiration should remain"));
+                }
+            }
+        }
+
+        private static async Task ExpiringKeyReplacedAsync(CancellationToken cancellationToken)
+        {
+            foreach (CachePolicy policy in Policies)
+            {
+                using (CacheBase<string, string> cache = CreateCache<string, string>(policy, 10, 1))
+                {
+                    cache.ExpirationIntervalMs = (int)CacheTestExpectations.ExpirationPollInterval.TotalMilliseconds;
+                    cache.AddReplace("was-expiring", "1", DateTime.UtcNow.AddMilliseconds(100));
+                    cache.AddReplace("was-expiring", "2");
+                    cache.AddReplace("now-expiring", "1");
+                    cache.AddReplace("now-expiring", "2", DateTime.UtcNow.AddMilliseconds(100));
+                    cache.AddReplace("removed", "1", DateTime.UtcNow.AddMilliseconds(100));
+                    cache.Remove("removed");
+                    cache.AddReplace("removed", "2");
+
+                    await WaitUntilAsync(
+                        () => !cache.Contains("now-expiring"),
+                        CacheTestExpectations.ExpirationTimeout,
+                        PolicyMessage(policy, "a key replaced with an expiration should expire"),
+                        cancellationToken);
+                    await Task.Delay(200, cancellationToken);
+
+                    AssertEqual("2", cache.Get("was-expiring"), PolicyMessage(policy, "a key replaced without an expiration should not expire"));
+                    AssertEqual("2", cache.Get("removed"), PolicyMessage(policy, "a key removed and re-added without an expiration should not expire"));
+                }
+            }
+        }
+
+        private static Task MemoryEvictionScalesAsync(CancellationToken cancellationToken)
+        {
+            foreach (CachePolicy policy in Policies)
+            {
+                using (CacheBase<int, string> cache = CreateCache<int, string>(policy, CacheTestExpectations.ScaleInsertCount + 1, 1))
+                {
+                    cache.MaxMemoryBytes = CacheTestExpectations.ScaleCapacity;
+                    cache.SizeEstimator = value => 1;
+
+                    Stopwatch stopwatch = Stopwatch.StartNew();
+                    for (int i = 0; i < CacheTestExpectations.ScaleInsertCount; i++)
+                    {
+                        cache.AddReplace(i, "v");
+                    }
+                    stopwatch.Stop();
+
+                    int firstSurvivor = CacheTestExpectations.ScaleInsertCount - CacheTestExpectations.ScaleCapacity;
+                    AssertEqual(CacheTestExpectations.ScaleCapacity, cache.Count(), PolicyMessage(policy, "cache should hold MaxMemoryBytes entries"));
+                    AssertEqual((long)CacheTestExpectations.ScaleCapacity, cache.CurrentMemoryBytes, PolicyMessage(policy, "memory should equal the limit"));
+                    AssertFalse(cache.Contains(firstSurvivor - 1), PolicyMessage(policy, "the last evicted key should be gone"));
+                    AssertTrue(cache.Contains(firstSurvivor), PolicyMessage(policy, "the oldest survivor should remain"));
+                    AssertTrue(stopwatch.Elapsed <= CacheTestExpectations.ScaleBudget, PolicyMessage(policy, "memory eviction at scale exceeded budget: " + stopwatch.Elapsed));
+                }
+            }
+
+            return Task.CompletedTask;
+        }
+
+        private static async Task MutableValueAccountingAsync(CancellationToken cancellationToken)
+        {
+            foreach (CachePolicy policy in Policies)
+            {
+                using (CacheBase<string, MutableValue> cache = CreateCache<string, MutableValue>(policy, 3, 1))
+                {
+                    cache.MaxMemoryBytes = 1000000;
+                    cache.SizeEstimator = value => value.Size;
+                    cache.ExpirationIntervalMs = (int)CacheTestExpectations.ExpirationPollInterval.TotalMilliseconds;
+
+                    // Remove
+                    MutableValue a = new MutableValue(10);
+                    cache.AddReplace("a", a);
+                    a.Size = 50;
+                    cache.Remove("a");
+                    AssertEqual(0L, cache.CurrentMemoryBytes, PolicyMessage(policy, "Remove should subtract the size the value was added with"));
+
+                    // TryRemove
+                    MutableValue b = new MutableValue(10);
+                    cache.AddReplace("b", b);
+                    b.Size = 3;
+                    cache.TryRemove("b", out MutableValue removed);
+                    AssertEqual(0L, cache.CurrentMemoryBytes, PolicyMessage(policy, "TryRemove should subtract the size the value was added with"));
+
+                    // Replace with the same object re-estimates it
+                    MutableValue c = new MutableValue(10);
+                    cache.AddReplace("c", c);
+                    c.Size = 70;
+                    cache.AddReplace("c", c);
+                    AssertEqual(70L, cache.CurrentMemoryBytes, PolicyMessage(policy, "re-adding a changed value should count its new size"));
+                    cache.Remove("c");
+                    AssertEqual(0L, cache.CurrentMemoryBytes, PolicyMessage(policy, "memory should return to zero"));
+
+                    // Capacity eviction
+                    MutableValue d = new MutableValue(10);
+                    cache.AddReplace("d", d);
+                    d.Size = 40;
+                    cache.AddReplace("e", new MutableValue(1));
+                    cache.AddReplace("f", new MutableValue(1));
+                    cache.AddReplace("g", new MutableValue(1)); // evicts d
+                    AssertFalse(cache.Contains("d"), PolicyMessage(policy, "d should be evicted"));
+                    AssertEqual(3L, cache.CurrentMemoryBytes, PolicyMessage(policy, "eviction should subtract the size the value was added with"));
+
+                    // Expiration
+                    cache.Clear();
+                    MutableValue h = new MutableValue(10);
+                    cache.AddReplace("h", h, DateTime.UtcNow.AddMilliseconds(100));
+                    h.Size = 90;
+                    await WaitUntilAsync(
+                        () => !cache.Contains("h"),
+                        CacheTestExpectations.ExpirationTimeout,
+                        PolicyMessage(policy, "h should expire"),
+                        cancellationToken);
+                    AssertEqual(0L, cache.CurrentMemoryBytes, PolicyMessage(policy, "expiration should subtract the size the value was added with"));
+
+                    // Clear
+                    MutableValue i = new MutableValue(10);
+                    cache.AddReplace("i", i);
+                    i.Size = 25;
+                    cache.Clear();
+                    AssertEqual(0L, cache.CurrentMemoryBytes, PolicyMessage(policy, "clear should reset memory"));
+                }
+            }
+        }
+
+        private static Task EstimatorChangeAccountingAsync(CancellationToken cancellationToken)
+        {
+            foreach (CachePolicy policy in Policies)
+            {
+                using (CacheBase<string, string> cache = CreateCache<string, string>(policy, 10, 1))
+                {
+                    cache.MaxMemoryBytes = 1000000;
+                    cache.SizeEstimator = value => value.Length;
+                    cache.AddReplace("a", "abc");
+                    cache.AddReplace("b", "de");
+
+                    cache.SizeEstimator = value => 100;
+                    cache.Remove("a");
+                    AssertEqual(2L, cache.CurrentMemoryBytes, PolicyMessage(policy, "removing a should subtract the 3 it was added with"));
+
+                    cache.AddReplace("b", "xyz");
+                    AssertEqual(100L, cache.CurrentMemoryBytes, PolicyMessage(policy, "replacing b should subtract 2 and add the new estimate"));
+                }
             }
 
             return Task.CompletedTask;

@@ -188,6 +188,8 @@ namespace Caching
         internal int _ExpirationIntervalMs = 1000;
         internal readonly object _CacheLock = new object();
         internal Dictionary<T1, DataNode<T2>> _Cache;
+        internal LinkedList<T1> _Order;
+        internal HashSet<T1> _Expiring;
         internal IPersistenceDriver<T1, T2> _Persistence = null;
         internal CacheEvents<T1, T2> _Events = new CacheEvents<T1, T2>();
         internal Task _ExpirationTaskInstance = null;
@@ -212,6 +214,12 @@ namespace Caching
         internal abstract Task ExpirationTask(CancellationToken token = default);
 
         internal abstract string TelemetryCacheType { get; }
+
+        /// <summary>
+        /// True when an access moves an entry to the tail of the eviction order (LRU); false when only insertion
+        /// orders entries (FIFO).
+        /// </summary>
+        internal virtual bool OrderOnAccess => false;
 
         #endregion
 
@@ -563,6 +571,13 @@ namespace Caching
             node.LastUsed = now;
             node.LastUsedSequence = CacheSequence.Next();
 
+            // Policies ordered by use (LRU) move the entry to the tail of the eviction order. Callers hold _CacheLock.
+            if (OrderOnAccess && node.OrderNode is LinkedListNode<T1> orderNode && orderNode.List == _Order)
+            {
+                _Order.Remove(orderNode);
+                _Order.AddLast(orderNode);
+            }
+
             if (SlidingExpiration && node.Expiration.HasValue && node.ExpirationDuration.HasValue)
             {
                 node.Expiration = now.Add(node.ExpirationDuration.Value);
@@ -572,6 +587,100 @@ namespace Caching
         #endregion
 
         #region Internal-Methods
+
+        /// <summary>
+        /// Create empty entry structures: the dictionary, the policy-ordered list, and the set of expiring keys.
+        /// Callers hold _CacheLock, or are constructing the cache.
+        /// </summary>
+        internal void ResetEntries()
+        {
+            _Cache = _KeyComparer != null
+                ? new Dictionary<T1, DataNode<T2>>(_KeyComparer)
+                : new Dictionary<T1, DataNode<T2>>();
+            _Order = new LinkedList<T1>();
+            _Expiring = _KeyComparer != null
+                ? new HashSet<T1>(_KeyComparer)
+                : new HashSet<T1>();
+            CurrentMemoryBytes = 0;
+        }
+
+        /// <summary>
+        /// Add an entry at the tail of the eviction order. Callers hold _CacheLock and have removed any entry with the
+        /// same key.
+        /// </summary>
+        /// <param name="key">Key.</param>
+        /// <param name="node">Entry.</param>
+        /// <param name="size">Size to count in CurrentMemoryBytes (0 when memory is not tracked).</param>
+        internal void InsertEntry(T1 key, DataNode<T2> node, long size)
+        {
+            // Stamped under the lock, so sequence order and list order always agree.
+            node.AddedSequence = CacheSequence.Next();
+            node.LastUsedSequence = node.AddedSequence;
+            node.Size = size;
+            node.OrderNode = _Order.AddLast(key);
+            _Cache.Add(key, node);
+            if (node.Expiration.HasValue) _Expiring.Add(key);
+            CurrentMemoryBytes += size;
+        }
+
+        /// <summary>
+        /// Remove an entry from every structure and subtract the size counted when it was added. Callers hold _CacheLock.
+        /// </summary>
+        /// <param name="key">Key.</param>
+        /// <param name="node">The entry stored under the key.</param>
+        internal void RemoveEntry(T1 key, DataNode<T2> node)
+        {
+            _Cache.Remove(key);
+            if (node.OrderNode is LinkedListNode<T1> orderNode && orderNode.List == _Order) _Order.Remove(orderNode);
+            node.OrderNode = null;
+            _Expiring.Remove(key);
+            CurrentMemoryBytes -= node.Size;
+        }
+
+        /// <summary>
+        /// Remove up to count entries from the head of the eviction order. Callers hold _CacheLock.
+        /// </summary>
+        /// <param name="count">Maximum number of entries to remove.</param>
+        /// <returns>The removed keys, oldest first.</returns>
+        internal List<T1> EvictFromHead(int count)
+        {
+            List<T1> evicted = new List<T1>(Math.Min(count, _Cache.Count));
+            while (evicted.Count < count && _Order.First != null)
+            {
+                T1 key = _Order.First.Value;
+                if (_Cache.TryGetValue(key, out DataNode<T2> node))
+                {
+                    RemoveEntry(key, node);
+                }
+                else
+                {
+                    _Order.RemoveFirst();
+                }
+
+                evicted.Add(key);
+            }
+
+            return evicted;
+        }
+
+        /// <summary>
+        /// Find entries whose expiration has passed, looking only at entries that have an expiration. Callers hold _CacheLock.
+        /// </summary>
+        /// <param name="nowUtc">The current time.</param>
+        /// <returns>The expired entries; not yet removed.</returns>
+        internal List<KeyValuePair<T1, DataNode<T2>>> CollectExpired(DateTime nowUtc)
+        {
+            List<KeyValuePair<T1, DataNode<T2>>> expired = new List<KeyValuePair<T1, DataNode<T2>>>();
+            foreach (T1 key in _Expiring)
+            {
+                if (_Cache.TryGetValue(key, out DataNode<T2> node) && node.Expiration.HasValue && node.Expiration.Value < nowUtc)
+                {
+                    expired.Add(new KeyValuePair<T1, DataNode<T2>>(key, node));
+                }
+            }
+
+            return expired;
+        }
 
         /// <summary>
         /// Wait until the next expiration sweep is due. Re-evaluates the remaining time whenever ExpirationIntervalMs changes,
